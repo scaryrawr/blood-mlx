@@ -1,0 +1,91 @@
+namespace dispatch
+
+priv extern service Encoder {
+    fn launch(context: std.ffi.Ptr<u8>, source: [u8], width: u32, rows: u32, threads: u32) -> i32 = "mlx_encode"
+}
+
+priv const COMBINE: str = """
+    kernel void apply(device const T4 *x [[buffer(0)]],
+                      device const uint *order [[buffer(1)]],
+                      device const float *scores [[buffer(2)]],
+                      device T4 *out [[buffer(3)]], constant uint &width [[buffer(4)]],
+                      uint2 id [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {
+        float4 sum = 0;
+        uint base = id.y * 8;
+        for (uint k = 0; k < 8; ++k) {
+            uint row = order[base + k];
+            if (row >= grid.y * 8) {
+                out[id.y * width + id.x] = T4(float4(NAN));
+                return;
+            }
+            sum += float4(x[row * width + id.x]) * scores[base + k];
+        }
+        out[id.y * width + id.x] = T4(sum);
+    }
+    """
+
+priv const REDUCE9: str = """
+    kernel void apply(device const T4 *residual [[buffer(0)]],
+                      device const bfloat4 *contrib [[buffer(1)]],
+                      device const uint *order [[buffer(2)]],
+                      device T4 *out [[buffer(3)]], constant uint &width [[buffer(4)]],
+                      uint2 id [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {
+        uint i = id.y * width + id.x;
+        float4 total = float4(residual[i]);
+        for (uint k = 0; k < 9; ++k) {
+            uint row = order[9 * id.y + k];
+            if (row >= 9 * grid.y) {
+                out[i] = T4(float4(NAN));
+                return;
+            }
+            total += float4(contrib[row * width + id.x]);
+        }
+        out[i] = T4(total);
+    }
+    """
+
+priv const GATE: str = """
+    kernel void apply(device const T4 *gate [[buffer(0)]],
+                      device const T4 *up [[buffer(1)]],
+                      device T4 *out [[buffer(2)]], constant uint &width [[buffer(3)]],
+                      uint2 id [[thread_position_in_grid]]) {
+        uint i = id.y * width + id.x;
+        T4 result;
+        for (int j = 0; j < 4; ++j) {
+            auto x = gate[i][j];
+            auto e = magnitude_exp(x);
+            auto p = 1 / (1 + e);
+            T s = x < 0 ? p : 1 - p;
+            result[j] = T(x * s) * up[i][j];
+        }
+        out[i] = result;
+    }
+    """
+
+priv fn valid(cols: u32, rows: u32, experts: u32) -> bool {
+    cols > 0 && cols % 4 == 0 && rows > 0 && rows.to_u64() * cols.to_u64() <= std.u32.MAX.to_u64() / experts.to_u64()
+}
+
+@export("blood_combine")
+pub fn combine(ctx: std.ffi.Ptr<u8>, cols: u32, rows: u32) -> i32 needs { Encoder } {
+    if !valid(cols, rows, 8) { return -1 }
+    Encoder.launch(ctx, COMBINE, cols / 4, rows, 256)
+}
+
+@export("blood_gate")
+pub fn gate(ctx: std.ffi.Ptr<u8>, cols: u32, rows: u32) -> i32 needs { Encoder } {
+    if !valid(cols, rows, 1) { return -1 }
+    Encoder.launch(ctx, GATE, cols / 4, rows, 256)
+}
+
+@export("blood_reduce9")
+pub fn reduce9(ctx: std.ffi.Ptr<u8>, cols: u32, rows: u32) -> i32 needs { Encoder } {
+    if !valid(cols, rows, 9) { return -1 }
+    Encoder.launch(ctx, REDUCE9, cols / 4, rows, 256)
+}
+
+test "vector shape and route index limits" {
+    assert valid(2048, 1024, 8)
+    assert !valid(257, 4, 1)
+    assert !valid(4096, 131072, 8)
+}

@@ -1,0 +1,300 @@
+namespace mlx
+
+@derive(Copy)
+pub enum Device {
+    Cpu
+    Gpu
+}
+
+@derive(Copy, Eq)
+pub enum DType {
+    F32
+    F16
+    BF16
+    U32
+}
+
+pub fn DType.itemsize(dtype: DType) -> u64 {
+    match dtype {
+        .F32 => 4,
+        .F16 => 2,
+        .BF16 => 2,
+        .U32 => 4,
+    }
+}
+
+priv fn dtype_code(dtype: DType) -> u8 {
+    match dtype {
+        .F32 => 0,
+        .F16 => 1,
+        .BF16 => 2,
+        .U32 => 3,
+    }
+}
+
+@derive(Copy)
+pub enum Error {
+    InvalidShape
+    DTypeMismatch { expected: DType, actual: DType }
+    UnsupportedDType
+    OutOfBounds
+    LengthMismatch { expected: u64, actual: u64 }
+    Backend
+}
+
+priv extern service Native {
+    fn allocate(rows: i32, cols: i32, dtype: u8) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_allocate_typed"
+    fn write_f32(array: std.ffi.Ptr<u8>, offset: u64, values: [f32]) -> i32 = "blood_mlx_write_f32"
+    fn write_f16(array: std.ffi.Ptr<u8>, offset: u64, values: [f16]) -> i32 = "blood_mlx_write_f16"
+    fn write_bf16(array: std.ffi.Ptr<u8>, offset: u64, values: [u16]) -> i32 = "blood_mlx_write_bf16"
+    fn write_u32(array: std.ffi.Ptr<u8>, offset: u64, values: [u32]) -> i32 = "blood_mlx_write_u32"
+    fn read_f32(array: std.ffi.Ptr<u8>, offset: u64, mut output: [f32]) -> i32 = "blood_mlx_read_f32"
+    fn read_f16(array: std.ffi.Ptr<u8>, offset: u64, mut output: [f16]) -> i32 = "blood_mlx_read_f16"
+    fn read_bf16(array: std.ffi.Ptr<u8>, offset: u64, mut output: [u16]) -> i32 = "blood_mlx_read_bf16"
+    fn read_u32(array: std.ffi.Ptr<u8>, offset: u64, mut output: [u32]) -> i32 = "blood_mlx_read_u32"
+    fn share(array: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_share"
+    fn metal_buffer(array: std.ffi.Ptr<u8>) -> std.ffi.Ptr<u8> = "blood_mlx_metal_buffer"
+    fn byte_offset(array: std.ffi.Ptr<u8>) -> u64 = "blood_mlx_byte_offset"
+    fn from_f32(values: [f32], rows: i32, cols: i32) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_from_f32"
+    fn from_f16(values: [f16], rows: i32, cols: i32) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_from_f16"
+    fn from_bf16(values: [u16], rows: i32, cols: i32) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_from_bf16"
+    fn from_u32(values: [u32], rows: i32, cols: i32) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_from_u32"
+    fn astype(array: std.ffi.Ptr<u8>, dtype: u8, gpu: u8) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_astype"
+    fn add(left: std.ffi.Ptr<u8>, right: std.ffi.Ptr<u8>, gpu: u8) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_add"
+    fn matmul(left: std.ffi.Ptr<u8>, right: std.ffi.Ptr<u8>, gpu: u8) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_matmul"
+    fn eval(array: std.ffi.Ptr<u8>) -> i32 = "blood_mlx_eval"
+    fn release(array: std.ffi.Ptr<u8>) -> () = "blood_mlx_release"
+}
+
+/// Wire the native MLX service at a Blood entry point or test.
+pub bundle Runtime = { Native }
+
+/// An owned, rank-two MLX array. Keep lazy graphs on their creating thread.
+pub linear struct Array {
+    priv handle: std.ffi.Ptr<u8>
+    priv nrows: i32
+    priv ncols: i32
+    priv kind: DType
+}
+
+pub fn Array.dtype(array: Array) -> DType {
+    array.kind
+}
+
+pub fn Array.len(array: Array) -> u64 {
+    array.nrows.to_u64() * array.ncols.to_u64()
+}
+
+priv fn require_dtype(array: Array, expected: DType) fails { Error } {
+    if array.kind != expected {
+        fail .DTypeMismatch { expected: expected, actual: array.kind }
+    }
+}
+
+priv fn check_range(array: Array, dtype: DType, offset: u64, count: u64) fails { Error } {
+    require_dtype(array, dtype)?
+    if offset > array.len() || count > array.len() - offset {
+        fail .OutOfBounds
+    }
+}
+
+pub fn Array.rows(array: Array) -> i32 {
+    array.nrows
+}
+
+pub fn Array.cols(array: Array) -> i32 {
+    array.ncols
+}
+
+/// Exclusive, zero-initialized MLX storage. Consume with into_array or release.
+pub linear struct F32Buffer {
+    priv array: Array
+}
+
+priv fn allocate(rows: i32, cols: i32, dtype: DType) -> Array needs { Runtime } fails { Error } {
+    if rows <= 0 || cols <= 0 {
+        fail .InvalidShape
+    }
+    wrap(Native.allocate(rows, cols, dtype_code(dtype)), rows, cols, dtype)?
+}
+
+pub fn F32Buffer.new(rows: i32, cols: i32) -> F32Buffer needs { Runtime } fails { Error } {
+    let array = allocate(rows, cols, .F32)?
+    F32Buffer { array: move array }
+}
+
+/// Write one row-major element. Out-of-bounds indices trap.
+pub fn F32Buffer.set(mut buffer: F32Buffer, index: u64, value: f32) needs { Runtime } {
+    let status = Native.write_f32(buffer.array.handle, index, [value])
+    assert status == 0
+}
+
+/// Borrow an id<MTLBuffer> for exclusive external writes. Wait for all commands
+/// to finish before set, into_array or release. The handle expires on consumption.
+pub fn F32Buffer.metal_buffer(mut buffer: F32Buffer) -> std.ffi.Ptr<u8> needs { Runtime } {
+    Native.metal_buffer(buffer.array.handle)
+}
+
+/// Byte offset of the first f32 in the borrowed Metal buffer.
+pub fn F32Buffer.byte_offset(buffer: F32Buffer) -> u64 needs { Runtime } {
+    Native.byte_offset(buffer.array.handle)
+}
+
+/// Transfer completed storage to MLX. This does not synchronize external queues.
+pub fn F32Buffer.into_array(move buffer: F32Buffer) -> Array {
+    let F32Buffer { array } = move buffer
+    move array
+}
+
+pub fn F32Buffer.release(move buffer: F32Buffer) needs { Runtime } {
+    Array.release(F32Buffer.into_array(move buffer))
+}
+
+/// Independently owns a reference to evaluated, row-major shared storage.
+pub linear struct SharedF32 {
+    priv array: Array
+}
+
+pub fn Array.share_f32(mut array: Array) -> SharedF32 needs { Runtime } fails { Error } {
+    require_dtype(array, .F32)?
+    let owner = shared_owner(mut array)?
+    SharedF32 { array: move owner }
+}
+
+pub fn SharedF32.len(shared: SharedF32) -> u64 {
+    shared.array.len()
+}
+
+/// Read one row-major element. Out-of-bounds indices trap.
+pub fn SharedF32.get(shared: SharedF32, index: u64) -> f32 needs { Runtime } {
+    let out: [f32; 1] = [0.0]
+    let status = Native.read_f32(shared.array.handle, index, mut out)
+    assert status == 0
+    out[0]
+}
+
+/// Borrow an id<MTLBuffer> for read-only use until SharedF32.release.
+pub fn SharedF32.metal_buffer(shared: SharedF32) -> std.ffi.Ptr<u8> needs { Runtime } {
+    Native.metal_buffer(shared.array.handle)
+}
+
+pub fn SharedF32.byte_offset(shared: SharedF32) -> u64 needs { Runtime } {
+    Native.byte_offset(shared.array.handle)
+}
+
+pub fn SharedF32.release(move shared: SharedF32) needs { Runtime } {
+    let SharedF32 { array } = move shared
+    Array.release(move array)
+}
+
+priv fn check_length(rows: i32, cols: i32, actual: u64) fails { Error } {
+    if rows <= 0 || cols <= 0 {
+        fail .InvalidShape
+    }
+    let expected = rows.to_u64() * cols.to_u64()
+    if actual != expected {
+        fail .LengthMismatch { expected: expected, actual: actual }
+    }
+}
+
+/// Copies row-major input into MLX storage.
+pub fn Array.from_f32(values: [f32], rows: i32, cols: i32) -> Array needs { Runtime } fails { Error } {
+    check_length(rows, cols, values.len())?
+    wrap(Native.from_f32(values, rows, cols), rows, cols, .F32)?
+}
+
+pub fn Array.from_f16(values: [f16], rows: i32, cols: i32) -> Array needs { Runtime } fails { Error } {
+    check_length(rows, cols, values.len())?
+    wrap(Native.from_f16(values, rows, cols), rows, cols, .F16)?
+}
+
+pub fn Array.from_bf16_bits(values: [u16], rows: i32, cols: i32) -> Array needs { Runtime } fails { Error } {
+    check_length(rows, cols, values.len())?
+    wrap(Native.from_bf16(values, rows, cols), rows, cols, .BF16)?
+}
+
+pub fn Array.from_u32(values: [u32], rows: i32, cols: i32) -> Array needs { Runtime } fails { Error } {
+    check_length(rows, cols, values.len())?
+    wrap(Native.from_u32(values, rows, cols), rows, cols, .U32)?
+}
+
+/// Numeric conversion using MLX's cast semantics on the requested device.
+pub fn Array.astype(array: Array, dtype: DType, device: Device) -> Array needs { Runtime } fails { Error } {
+    let handle = Native.astype(array.handle, dtype_code(dtype), gpu_flag(device))
+    wrap(handle, array.rows(), array.cols(), dtype)?
+}
+
+/// Builds a lazy, elementwise sum of two equally shaped arrays.
+pub fn Array.add(left: Array, right: Array, device: Device) -> Array needs { Runtime } fails { Error } {
+    if left.nrows != right.nrows || left.ncols != right.ncols {
+        fail .InvalidShape
+    }
+    require_dtype(right, left.kind)?
+    let handle = Native.add(left.handle, right.handle, gpu_flag(device))
+    wrap(handle, left.nrows, left.ncols, left.kind)?
+}
+
+/// Builds a lazy matrix product. The output shape is (left.rows(), right.cols()).
+pub fn Array.matmul(left: Array, right: Array, device: Device) -> Array needs { Runtime } fails { Error } {
+    if left.ncols != right.nrows {
+        fail .InvalidShape
+    }
+    require_dtype(right, left.kind)?
+    if left.kind is .U32 {
+        fail .UnsupportedDType
+    }
+    let handle = Native.matmul(left.handle, right.handle, gpu_flag(device))
+    wrap(handle, left.nrows, right.ncols, left.kind)?
+}
+
+/// Evaluates the graph and waits for its result.
+pub fn Array.eval(mut array: Array) -> () needs { Runtime } fails { Error } {
+    let status = Native.eval(array.handle)
+    if status != 0 {
+        fail .Backend
+    }
+}
+
+/// Evaluates as needed and copies into an exactly sized row-major buffer.
+pub fn Array.copy_to(mut array: Array, mut output: [f32]) -> () needs { Runtime } fails { Error } {
+    check_output(array, .F32, output.len())?
+    if Native.read_f32(array.handle, 0, mut output) != 0 { fail .Backend }
+}
+
+pub fn Array.copy_to_f16(mut array: Array, mut output: [f16]) needs { Runtime } fails { Error } {
+    check_output(array, .F16, output.len())?
+    if Native.read_f16(array.handle, 0, mut output) != 0 { fail .Backend }
+}
+
+pub fn Array.copy_to_bf16_bits(mut array: Array, mut output: [u16]) needs { Runtime } fails { Error } {
+    check_output(array, .BF16, output.len())?
+    if Native.read_bf16(array.handle, 0, mut output) != 0 { fail .Backend }
+}
+
+pub fn Array.copy_to_u32(mut array: Array, mut output: [u32]) needs { Runtime } fails { Error } {
+    check_output(array, .U32, output.len())?
+    if Native.read_u32(array.handle, 0, mut output) != 0 { fail .Backend }
+}
+
+priv fn check_output(array: Array, dtype: DType, actual: u64) fails { Error } {
+    require_dtype(array, dtype)?
+    if actual != array.len() {
+        fail .LengthMismatch { expected: array.len(), actual: actual }
+    }
+}
+
+pub fn Array.release(move array: Array) needs { Runtime } {
+    let Array { handle, .. } = move array
+    Native.release(handle)
+}
+
+priv fn wrap(result: Option<std.ffi.Ptr<u8>>, rows: i32, cols: i32, dtype: DType) -> Array fails { Error } {
+    let .Some(handle) = result else {
+        fail .Backend
+    }
+    Array { handle: handle, nrows: rows, ncols: cols, kind: dtype }
+}
+
+priv fn gpu_flag(device: Device) -> u8 {
+    if device is .Gpu { 1 } else { 0 }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "mlx_demo"
+    entry: "mlx_demo.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "mlx", allow_ffi: true }]
+}

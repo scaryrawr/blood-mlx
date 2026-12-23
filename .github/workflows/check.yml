@@ -1,0 +1,90 @@
+name: Check bindings
+on:
+  push:
+    branches: [main]
+    paths: ['**/*.blood', 'native/**', 'stream-example/**', 'CMakeLists.txt', '.github/workflows/check.yml']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      require_metal:
+        description: Require a Metal device
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: bindings-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-15' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - name: Install the pinned compiler
+        shell: bash
+        run: |
+          case "$(uname -sm)" in
+            'Darwin arm64')
+              platform=macos-arm64
+              sha=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+            'Linux x86_64')
+              platform=linux-x86_64
+              sha=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+            *) exit 1 ;;
+          esac
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-$platform.tar.gz" -o compiler.tar.gz
+          echo "$sha  compiler.tar.gz" | shasum -a 256 -c -
+          tar -xzf compiler.tar.gz
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Check Blood sources
+        run: |
+          blood check
+          blood lint
+      - name: Test dispatch geometry
+        working-directory: stream-example
+        run: |
+          blood test --engine native
+          blood check
+          blood lint
+      - if: runner.os == 'macOS'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Build both native examples
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx metal -v; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal -v
+          fi
+          cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/native --target blood_mlx --parallel 3
+          blood build mlx_demo.main -o build/mlx-demo
+          python -m pip install mlx==0.32.5 nanobind==3.1.0
+          cmake -S stream-example -B build/stream -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$(command -v python)"
+          cmake --build build/stream --parallel 3
+      - name: Check device availability
+        if: runner.os == 'macOS'
+        id: device
+        run: |
+          available=$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+          echo "Metal device available: $available" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$available" != true ]]; then
+            echo '::warning::No Metal device. Hardware tests skipped.'
+            [[ '${{ inputs.require_metal }}' != true ]]
+          fi
+      - name: Test Metal hardware
+        if: steps.device.outputs.available == 'true'
+        env:
+          MTL_DEBUG_LAYER: '1'
+          MTL_SHADER_VALIDATION: '1'
+        run: |
+          blood test --engine native --release
+          ./build/mlx-demo
+          PYTHONPATH=build/stream python stream-example/check.py

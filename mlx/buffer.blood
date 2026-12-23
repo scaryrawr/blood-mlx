@@ -1,0 +1,129 @@
+namespace mlx
+
+/// Exclusive zeroed storage. Offsets in slice methods count elements.
+pub linear struct Buffer {
+    priv array: Array
+}
+
+pub fn Buffer.new(rows: i32, cols: i32, dtype: DType) -> Buffer needs { Runtime } fails { Error } {
+    let array = allocate(rows, cols, dtype)?
+    Buffer { array: move array }
+}
+
+pub fn Buffer.dtype(buffer: Buffer) -> DType {
+    buffer.array.dtype()
+}
+
+pub fn Buffer.len(buffer: Buffer) -> u64 {
+    buffer.array.len()
+}
+
+pub fn Buffer.write_f32(mut buffer: Buffer, offset: u64, values: [f32]) needs { Runtime } fails { Error } {
+    write_f32_range(mut buffer.array, offset, values)?
+}
+
+pub fn F32Buffer.write(mut buffer: F32Buffer, offset: u64, values: [f32]) needs { Runtime } fails { Error } {
+    write_f32_range(mut buffer.array, offset, values)?
+}
+
+priv fn write_f32_range(mut array: Array, offset: u64, values: [f32]) needs { Runtime } fails { Error } {
+    check_range(array, .F32, offset, values.len())?
+    if Native.write_f32(array.handle, offset, values) != 0 { fail .Backend }
+}
+
+pub fn Buffer.write_f16(mut buffer: Buffer, offset: u64, values: [f16]) needs { Runtime } fails { Error } {
+    check_range(buffer.array, .F16, offset, values.len())?
+    if Native.write_f16(buffer.array.handle, offset, values) != 0 { fail .Backend }
+}
+
+pub fn Buffer.write_bf16_bits(mut buffer: Buffer, offset: u64, values: [u16]) needs { Runtime } fails { Error } {
+    check_range(buffer.array, .BF16, offset, values.len())?
+    if Native.write_bf16(buffer.array.handle, offset, values) != 0 { fail .Backend }
+}
+
+pub fn Buffer.write_u32(mut buffer: Buffer, offset: u64, values: [u32]) needs { Runtime } fails { Error } {
+    check_range(buffer.array, .U32, offset, values.len())?
+    if Native.write_u32(buffer.array.handle, offset, values) != 0 { fail .Backend }
+}
+
+/// Exclusive external access. Wait for completion before further use or release.
+pub fn Buffer.metal_buffer(mut buffer: Buffer) -> std.ffi.Ptr<u8> needs { Runtime } {
+    Native.metal_buffer(buffer.array.handle)
+}
+
+pub fn Buffer.byte_offset(buffer: Buffer) -> u64 needs { Runtime } {
+    Native.byte_offset(buffer.array.handle)
+}
+
+pub fn Buffer.into_array(move buffer: Buffer) -> Array {
+    let Buffer { array } = move buffer
+    move array
+}
+
+pub fn Buffer.release(move buffer: Buffer) needs { Runtime } {
+    Array.release(Buffer.into_array(move buffer))
+}
+
+/// Independently retained, evaluated row-major data for CPU and Metal readers.
+pub linear struct SharedBuffer {
+    priv array: Array
+}
+
+priv fn shared_owner(mut array: Array) -> Array needs { Runtime } fails { Error } {
+    wrap(Native.share(array.handle), array.rows(), array.cols(), array.dtype())?
+}
+
+pub fn Array.share(mut array: Array) -> SharedBuffer needs { Runtime } fails { Error } {
+    let owner = shared_owner(mut array)?
+    SharedBuffer { array: move owner }
+}
+
+pub fn SharedBuffer.dtype(buffer: SharedBuffer) -> DType {
+    buffer.array.dtype()
+}
+
+pub fn SharedBuffer.len(buffer: SharedBuffer) -> u64 {
+    buffer.array.len()
+}
+
+pub fn SharedBuffer.read_f32(buffer: SharedBuffer, offset: u64, mut output: [f32]) needs { Runtime } fails { Error } {
+    read_f32_range(buffer.array, offset, mut output)?
+}
+
+pub fn SharedF32.read(buffer: SharedF32, offset: u64, mut output: [f32]) needs { Runtime } fails { Error } {
+    read_f32_range(buffer.array, offset, mut output)?
+}
+
+priv fn read_f32_range(array: Array, offset: u64, mut output: [f32]) needs { Runtime } fails { Error } {
+    check_range(array, .F32, offset, output.len())?
+    if Native.read_f32(array.handle, offset, mut output) != 0 { fail .Backend }
+}
+
+pub fn SharedBuffer.read_f16(buffer: SharedBuffer, offset: u64, mut output: [f16]) needs { Runtime } fails { Error } {
+    check_range(buffer.array, .F16, offset, output.len())?
+    if Native.read_f16(buffer.array.handle, offset, mut output) != 0 { fail .Backend }
+}
+
+pub fn SharedBuffer.read_bf16_bits(buffer: SharedBuffer, offset: u64, mut output: [u16]) needs { Runtime } fails { Error } {
+    check_range(buffer.array, .BF16, offset, output.len())?
+    if Native.read_bf16(buffer.array.handle, offset, mut output) != 0 { fail .Backend }
+}
+
+pub fn SharedBuffer.read_u32(buffer: SharedBuffer, offset: u64, mut output: [u32]) needs { Runtime } fails { Error } {
+    check_range(buffer.array, .U32, offset, output.len())?
+    if Native.read_u32(buffer.array.handle, offset, mut output) != 0 { fail .Backend }
+}
+
+/// Borrow an id<MTLBuffer> for read-only use through command completion.
+pub fn SharedBuffer.metal_buffer(buffer: SharedBuffer) -> std.ffi.Ptr<u8> needs { Runtime } {
+    Native.metal_buffer(buffer.array.handle)
+}
+
+pub fn SharedBuffer.byte_offset(buffer: SharedBuffer) -> u64 needs { Runtime } {
+    Native.byte_offset(buffer.array.handle)
+}
+
+pub fn SharedBuffer.release(move buffer: SharedBuffer) needs { Runtime } {
+    let SharedBuffer { array } = move buffer
+    Array.release(move array)
+}

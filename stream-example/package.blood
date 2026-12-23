@@ -1,0 +1,4 @@
+Package {
+    name: "dispatch"
+    ffi: Ffi { symbols: ["blood_combine", "blood_gate", "blood_reduce9", "mlx_encode"] }
+}

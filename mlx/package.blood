@@ -1,0 +1,39 @@
+Package {
+    name: "mlx"
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "blood_mlx_from_f32",
+            "blood_mlx_from_f16",
+            "blood_mlx_from_bf16",
+            "blood_mlx_from_u32",
+            "blood_mlx_astype",
+            "blood_mlx_allocate_typed",
+            "blood_mlx_write_f32",
+            "blood_mlx_write_f16",
+            "blood_mlx_write_bf16",
+            "blood_mlx_write_u32",
+            "blood_mlx_read_f32",
+            "blood_mlx_read_f16",
+            "blood_mlx_read_bf16",
+            "blood_mlx_read_u32",
+            "blood_mlx_share",
+            "blood_mlx_test_address",
+            "blood_mlx_test_slice",
+            "blood_mlx_metal_buffer",
+            "blood_mlx_byte_offset",
+            "blood_mlx_add",
+            "blood_mlx_matmul",
+            "blood_mlx_eval",
+            "blood_mlx_release",
+            "blood_mlx_test_is_available",
+            "blood_mlx_test_contents",
+            "blood_mlx_test_blit",
+        ]
+        macos: Link {
+            lib_dirs: [".native"]
+            libs: ["blood_mlx"]
+        }
+    }
+}

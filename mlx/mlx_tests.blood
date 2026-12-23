@@ -1,0 +1,439 @@
+namespace mlx
+
+priv extern service Probe {
+    fn slice(array: std.ffi.Ptr<u8>, first_row: i32, first_col: i32) -> Option<std.ffi.Ptr<u8>> = "blood_mlx_test_slice"
+    fn blit(src: std.ffi.Ptr<u8>, src_offset: u64, dst: std.ffi.Ptr<u8>, dst_offset: u64, bytes: u64) -> i32 = "blood_mlx_test_blit"
+    fn contents(buffer: std.ffi.Ptr<u8>) -> u64 = "blood_mlx_test_contents"
+    fn address(array: std.ffi.Ptr<u8>) -> u64 = "blood_mlx_test_address"
+    fn is_available(handle: std.ffi.Ptr<u8>) -> i32 = "blood_mlx_test_is_available"
+}
+
+priv fn half_input() -> Array needs { Runtime } fails { Error } {
+    let b = Buffer.new(2, 2, .F16)?
+    errdefer Buffer.release(move b)
+    b.write_f16(1, [1.0, 2.0, 3.0])?
+    Buffer.into_array(move b)
+}
+
+test "f16 bulk writes and matmul preserve half precision on CPU and GPU" {
+    provide { Runtime } {
+        for device in [Device.Cpu, Device.Gpu] {
+            let a = half_input()?
+            defer Array.release(move a)
+            let product = a.matmul(a, device)?
+            defer Array.release(move product)
+            let values = product.share()?
+            defer SharedBuffer.release(move values)
+            assert values.dtype() is .F16
+            let output: [f16; 4] = [0.0; 4]
+            values.read_f16(0, mut output)?
+            assert output[0].to_f32() == 2.0f32 && output[1].to_f32() == 3.0f32
+            assert output[2].to_f32() == 6.0f32 && output[3].to_f32() == 11.0f32
+        }
+    }
+}
+
+test "bf16 matmul add and explicit conversion use the requested device" {
+    provide { Runtime } {
+        for device in [Device.Cpu, Device.Gpu] {
+            let input = Array.from_bf16_bits([0x3f80, 0x4000, 0x4040, 0x4080], 2, 2)?
+            defer Array.release(move input)
+            let product = input.matmul(input, device)?
+            defer Array.release(move product)
+            let bits: [u16; 4] = [0; 4]
+            product.copy_to_bf16_bits(mut bits)?
+            assert bits == [0x40e0, 0x4120, 0x4170, 0x41b0]
+            let sum = product.add(input, device)?
+            defer Array.release(move sum)
+            let converted = sum.astype(.F32, device)?
+            defer Array.release(move converted)
+            let out: [f32; 4] = [0.0; 4]
+            converted.copy_to(mut out)?
+            assert out == [8.0, 12.0, 18.0, 26.0]
+        }
+    }
+}
+
+test "u32 addition preserves unsigned bits and integer matmul is rejected" {
+    provide { Runtime } {
+        let input = Array.from_u32([0, 1, 0x80000001, 0xffffffff], 2, 2)?
+        defer Array.release(move input)
+        for device in [Device.Cpu, Device.Gpu] {
+            let sum = input.add(input, device)?
+            defer Array.release(move sum)
+            let out: [u32; 4] = [0; 4]
+            sum.copy_to_u32(mut out)?
+            assert out == [0, 2, 2, 0xfffffffe]
+            let invalid = try input.matmul(input, device)
+            assert array_error(move invalid) is .Some(.UnsupportedDType)
+        }
+    }
+}
+
+test "equal-width dtypes never alias through copies sharing or mixed arithmetic" {
+    provide { Runtime, Probe } {
+        let input = Array.from_f16([1.0, 2.0], 1, 2)?
+        defer Array.release(move input)
+        let other = Array.from_bf16_bits([0x3f80, 0x4000], 1, 2)?
+        defer Array.release(move other)
+        let mixed = try input.add(other, .Cpu)
+        assert array_error(move mixed) is .Some(.DTypeMismatch { expected: .F16, actual: .BF16 })
+        let sum = input.add(input, .Gpu)?
+        defer Array.release(move sum)
+        let bits: [u16; 2] = [9, 9]
+        let bad_read = try sum.copy_to_bf16_bits(mut bits)
+        assert bad_read is .Err(.DTypeMismatch { expected: .BF16, actual: .F16 })
+        assert bits == [9, 9]
+        let bad_share = try sum.share_f32()
+        match move bad_share {
+            .Ok(shared) => {
+                SharedF32.release(move shared)
+                assert false
+            },
+            .Err(error) => { assert error is .DTypeMismatch { expected: .F32, actual: .F16 } },
+        }
+        assert Probe.is_available(sum.handle) == 0
+        let half: [f16; 2] = [0.0; 2]
+        sum.copy_to_f16(mut half)?
+        assert half[0].to_f32() == 2.0f32 && half[1].to_f32() == 4.0f32
+        let ints = Array.from_u32([1, 2], 1, 2)?
+        defer Array.release(move ints)
+        let out: [f32; 2] = [3.0, 4.0]
+        let wrong = try ints.copy_to(mut out)
+        assert wrong is .Err(.DTypeMismatch { expected: .F32, actual: .U32 })
+        assert out == [3.0, 4.0]
+    }
+}
+
+priv fn retain(move input: Array) -> SharedBuffer needs { Runtime } fails { Error } {
+    defer Array.release(move input)
+    input.share()?
+}
+
+priv fn bf16_input() -> Array needs { Runtime, Probe, std.r#test.Asserts } fails { Error } {
+    let b = Buffer.new(2, 3, .BF16)?
+    errdefer Buffer.release(move b)
+    assert b.dtype().itemsize() == 2 && b.len() == 6
+    let wrong = try b.write_f16(0, [1.0])
+    assert wrong is .Err(.DTypeMismatch { expected: .F16, actual: .BF16 })
+    let outside = try b.write_bf16_bits(5, [1, 2])
+    assert outside is .Err(.OutOfBounds)
+    b.write_bf16_bits(6, [])?
+    b.write_bf16_bits(1, [0x8000, 0x7fc1, 0x3f80, 0x0001])?
+    let metal = b.metal_buffer()
+    assert Probe.contents(metal) + b.byte_offset() == Probe.address(b.array.handle)
+    Buffer.into_array(move b)
+}
+
+test "bf16 shared ranges preserve bits and reject offsets without touching output" {
+    provide { Runtime, Probe } {
+        let array = bf16_input()?
+        let address = Probe.address(array.handle)
+        let values = retain(move array)?
+        defer SharedBuffer.release(move values)
+        assert Probe.contents(values.metal_buffer()) + values.byte_offset() == address
+        assert values.len() == 6 && values.dtype() is .BF16
+        let out: [u16; 6] = [9; 6]
+        let outside = try values.read_bf16_bits(std.u64.MAX, mut out)
+        assert outside is .Err(.OutOfBounds)
+        assert out == [9, 9, 9, 9, 9, 9]
+        values.read_bf16_bits(0, mut out)?
+        assert out == [0, 0x8000, 0x7fc1, 0x3f80, 0x0001, 0]
+        let part: [u16; 2] = [0, 0]
+        values.read_bf16_bits(2, mut part)?
+        assert part == [0x7fc1, 0x3f80]
+    }
+}
+
+test "MLX view byte offsets and element offsets compose and strided copies respect rows" {
+    provide { Runtime, Probe } {
+        let base = Array.from_bf16_bits([1, 2, 3, 4, 5, 6], 2, 3)?
+        defer Array.release(move base)
+        let row = wrap(Probe.slice(base.handle, 1, 0), 1, 3, .BF16)?
+        let values = retain(move row)?
+        defer SharedBuffer.release(move values)
+        assert values.byte_offset() == 6
+        assert Probe.contents(values.metal_buffer()) + values.byte_offset() == Probe.address(values.array.handle)
+        let tail: [u16; 2] = [0, 0]
+        values.read_bf16_bits(1, mut tail)?
+        assert tail == [5, 6]
+        let columns = wrap(Probe.slice(base.handle, 0, 1), 2, 2, .BF16)?
+        defer Array.release(move columns)
+        let out: [u16; 4] = [0; 4]
+        columns.copy_to_bf16_bits(mut out)?
+        assert out == [2, 3, 5, 6]
+        let noncontiguous = try columns.share()
+        match move noncontiguous {
+            .Ok(shared) => {
+                SharedBuffer.release(move shared)
+                assert false
+            },
+            .Err(error) => { assert error is .Backend },
+        }
+    }
+}
+
+priv fn typed_input(dtype: DType) -> Array needs { Runtime } fails { Error } {
+    let b = Buffer.new(1, 3, dtype)?
+    errdefer Buffer.release(move b)
+    if dtype is .U32 {
+        b.write_u32(1, [0xffffffff, 7])?
+    } else {
+        b.write_f32(1, [2.0, 3.0])?
+    }
+    Buffer.into_array(move b)
+}
+
+test "bulk f32 and u32 slice offsets count elements and reject same-width type mismatches" {
+    provide { Runtime } {
+        let ints = retain(typed_input(.U32)?)?
+        defer SharedBuffer.release(move ints)
+        let floats = retain(typed_input(.F32)?)?
+        defer SharedBuffer.release(move floats)
+        let words: [u32; 2] = [0, 0]
+        ints.read_u32(1, mut words)?
+        assert words == [0xffffffff, 7]
+        let wrong = try floats.read_u32(0, mut words)
+        assert wrong is .Err(.DTypeMismatch { expected: .U32, actual: .F32 })
+        assert words == [0xffffffff, 7]
+        let output: [f32; 2] = [0.0, 0.0]
+        floats.read_f32(1, mut output)?
+        assert output == [2.0, 3.0]
+        let unused = Buffer.new(1, 1, .U32)?
+        Buffer.release(move unused)
+    }
+}
+
+priv fn managed_sum(device: Device) -> Array needs { Runtime, Probe, std.r#test.Asserts } fails { Error } {
+    let buffer = F32Buffer.new(2, 2)?
+    buffer.set(0, 1.0)
+    let written = try buffer.write(2, [3.0, 4.0])
+    if written is .Err(error) {
+        F32Buffer.release(move buffer)
+        fail error
+    }
+    let address = Probe.address(buffer.array.handle)
+    let input = F32Buffer.into_array(move buffer)
+    defer Array.release(move input)
+    let shared = input.share_f32()?
+    defer SharedF32.release(move shared)
+    assert Probe.address(shared.array.handle) == address
+    assert Probe.contents(shared.metal_buffer()) + shared.byte_offset() == address
+    input.add(input, device)?
+}
+
+priv fn retain_f32(move input: Array) -> SharedF32 needs { Runtime } fails { Error } {
+    defer Array.release(move input)
+    input.share_f32()?
+}
+
+test "shared storage outlives managed inputs and evaluated CPU and GPU results" {
+    provide { Runtime, Probe } {
+        for device in [Device.Cpu, Device.Gpu] {
+            let sum = managed_sum(device)?
+            assert Probe.is_available(sum.handle) == 0
+            let shared = retain_f32(move sum)?
+            defer SharedF32.release(move shared)
+            assert shared.len() == 4
+            assert shared.get(0) == 2.0f32 && shared.get(1) == 0.0f32
+            assert shared.get(2) == 6.0f32 && shared.get(3) == 8.0f32
+            let tail: [f32; 2] = [0.0; 2]
+            shared.read(2, mut tail)?
+            assert tail == [6.0, 8.0]
+            assert Probe.contents(shared.metal_buffer()) + shared.byte_offset() == Probe.address(shared.array.handle)
+        }
+    }
+}
+
+priv fn doubled(move input: Array) -> Array needs { Runtime } fails { Error } {
+    defer Array.release(move input)
+    input.add(input, .Gpu)?
+}
+
+test "an external Metal queue writes a new buffer before MLX GPU consumption" {
+    provide { Runtime, Probe } {
+        let source = product(.Gpu)?
+        defer Array.release(move source)
+        let values = source.share_f32()?
+        defer SharedF32.release(move values)
+        let buffer = F32Buffer.new(2, 1)?
+        let dst = buffer.metal_buffer()
+        let offset = buffer.byte_offset()
+        assert Probe.contents(dst) + offset == Probe.address(buffer.array.handle)
+        let bytes = values.len() * 4
+        assert Probe.blit(values.metal_buffer(), values.byte_offset(), dst, std.u64.MAX - 3, bytes) == 1
+        let status = Probe.blit(values.metal_buffer(), values.byte_offset(), dst, offset, bytes)
+        if status != 0 {
+            F32Buffer.release(move buffer)
+            assert status == 0
+            return
+        }
+        let sum = doubled(F32Buffer.into_array(move buffer))?
+        defer Array.release(move sum)
+        let result = sum.share_f32()?
+        defer SharedF32.release(move result)
+        assert result.get(0) == 14.0f32 && result.get(1) == 32.0f32
+    }
+}
+
+test "a shared input remains readable while a GPU graph consumes its last array handle" {
+    provide { Runtime, Probe } {
+        let buffer = F32Buffer.new(1, 2)?
+        buffer.set(1, 7.0)
+        let input = F32Buffer.into_array(move buffer)
+        let attempt = try input.share_f32()
+        let held = match move attempt {
+            .Ok(shared) => move shared,
+            .Err(error) => {
+                Array.release(move input)
+                fail error
+            },
+        }
+        defer SharedF32.release(move held)
+        let sum = doubled(move input)?
+        defer Array.release(move sum)
+        let result = sum.share_f32()?
+        defer SharedF32.release(move result)
+        assert result.get(1) == 14.0f32
+        assert held.get(1) == 7.0f32
+        assert Probe.address(held.array.handle) != Probe.address(result.array.handle)
+    }
+}
+
+test "managed construction rejects invalid dimensions and allows abandoning a buffer" {
+    provide { Runtime } {
+        let abandoned = F32Buffer.new(1, 1)?
+        F32Buffer.release(move abandoned)
+        let invalid = try F32Buffer.new(0, 1)
+        match move invalid {
+            .Ok(buffer) => {
+                F32Buffer.release(move buffer)
+                assert false
+            },
+            .Err(error) => { assert error is .InvalidShape },
+        }
+    }
+}
+
+test "a matrix exceeding the native byte range fails before allocation" {
+    provide { Runtime } {
+        let result = try F32Buffer.new(std.i32.MAX, std.i32.MAX)
+        match move result {
+            .Ok(buffer) => {
+                F32Buffer.release(move buffer)
+                assert false
+            },
+            .Err(error) => { assert error is .Backend },
+        }
+    }
+}
+
+test "lazy CPU sum owns its inputs and copies into a Blood buffer" {
+    provide { Runtime, Probe } {
+        let sum = make_sum()?
+        defer Array.release(move sum)
+        assert sum.rows() == 1
+        assert sum.cols() == 2
+        assert Probe.is_available(sum.handle) == 0
+        let output: [f32; 2] = [0.0, 0.0]
+        sum.copy_to(mut output)?
+        assert output[0] == 4.0f32 && output[1] == 6.0f32
+        assert Probe.is_available(sum.handle) == 1
+    }
+}
+
+priv fn make_sum() -> Array needs { Runtime } fails { Error } {
+    let input: [f32; 2] = [1.0, 2.0]
+    let left = Array.from_f32(input, 1, 2)?
+    defer Array.release(move left)
+    input[0] = 100.0
+    let right = Array.from_f32([3.0, 4.0], 1, 2)?
+    defer Array.release(move right)
+    left.add(right, .Cpu)?
+}
+
+test "copy rejects an undersized buffer without changing it" {
+    provide { Runtime } {
+        let array = Array.from_f32([1.0, 2.0], 1, 2)?
+        defer Array.release(move array)
+        let output: [f32; 1] = [9.0]
+        let result = try array.copy_to(mut output)
+        assert result is .Err(.LengthMismatch { expected: 2, actual: 1 })
+        assert output[0] == 9.0f32
+    }
+}
+
+priv fn product(device: Device) -> Array needs { Runtime } fails { Error } {
+    let left = Array.from_f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3)?
+    defer Array.release(move left)
+    let right = Array.from_f32([1.0, 0.0, 2.0], 3, 1)?
+    defer Array.release(move right)
+    left.matmul(right, device)?
+}
+
+test "CPU matmul stays lazy until explicit evaluation even after its input handles are released" {
+    provide { Runtime, Probe } {
+        let result = product(.Cpu)?
+        defer Array.release(move result)
+        assert result.rows() == 2 && result.cols() == 1
+        assert Probe.is_available(result.handle) == 0
+        result.eval()?
+        assert Probe.is_available(result.handle) == 1
+        let out: [f32; 2] = [0.0, 0.0]
+        result.copy_to(mut out)?
+        assert out == [7.0, 16.0]
+    }
+}
+
+test "GPU copy_to evaluates a pending matmul and reads its result" {
+    provide { Runtime, Probe } {
+        let result = product(.Gpu)?
+        defer Array.release(move result)
+        assert Probe.is_available(result.handle) == 0
+        let out: [f32; 2] = [0.0, 0.0]
+        result.copy_to(mut out)?
+        assert Probe.is_available(result.handle) == 1
+        assert out == [7.0, 16.0]
+    }
+}
+
+priv fn array_error(move result: Result<Array, Error>) -> Option<Error> needs { Runtime } {
+    match move result {
+        .Ok(array) => {
+            Array.release(move array)
+            .None
+        },
+        .Err(error) => .Some(error),
+    }
+}
+
+test "a null native matrix handle becomes a backend error" {
+    provide { Runtime } {
+        let handle = Native.from_f32([1.0], 1, 2)
+        let result = try wrap(handle, 1, 2, .F32)
+        assert array_error(move result) is .Some(.Backend)
+    }
+}
+
+test "matrix operations reject invalid dimensions lengths and incompatible shapes" {
+    provide { Runtime } {
+        let bad_dims = try Array.from_f32([], 0, 1)
+        let bad_len = try Array.from_f32([1.0], 1, 2)
+        assert array_error(move bad_dims) is .Some(.InvalidShape)
+        assert array_error(move bad_len) is .Some(.LengthMismatch { expected: 2, actual: 1 })
+
+        let left = Array.from_f32([1.0, 2.0], 1, 2)?
+        defer Array.release(move left)
+        let right = Array.from_f32([3.0], 1, 1)?
+        defer Array.release(move right)
+        let bad_sum = try left.add(right, .Cpu)
+        let bad_product = try left.matmul(right, .Cpu)
+        assert array_error(move bad_sum) is .Some(.InvalidShape)
+        assert array_error(move bad_product) is .Some(.InvalidShape)
+
+        let out: [f32; 3] = [9.0; 3]
+        let oversized = try left.copy_to(mut out)
+        assert oversized is .Err(.LengthMismatch { expected: 2, actual: 3 })
+        assert out == [9.0, 9.0, 9.0]
+    }
+}

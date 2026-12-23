@@ -1,0 +1,24 @@
+namespace mlx_demo
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { mlx.Error } {
+    let ok = provide { mlx.Runtime } { run()? }
+    if !ok {
+        std.sys.Stdio.eprintln("MLX returned an unexpected GPU result")
+        return 1
+    }
+    std.sys.Stdio.write_out("MLX GPU result: [58, 64; 139, 154]\n") ?? return 1
+    0
+}
+
+priv fn run() -> bool needs { mlx.Runtime } fails { mlx.Error } {
+    let left = mlx.Array.from_f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3)?
+    defer mlx.Array.release(move left)
+    let right = mlx.Array.from_f32([7.0, 8.0, 9.0, 10.0, 11.0, 12.0], 3, 2)?
+    defer mlx.Array.release(move right)
+    let product = left.matmul(right, .Gpu)?
+    defer mlx.Array.release(move product)
+    product.eval()?
+    let output: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    product.copy_to(mut output)?
+    output[0] == 58.0 && output[1] == 64.0 && output[2] == 139.0 && output[3] == 154.0
+}
