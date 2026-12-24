@@ -7,7 +7,7 @@ lazy operations on CPU or Metal, and row-major bulk transfers.
 
 ## Run on Apple silicon
 
-Requires Blood 0.0.19, CMake 3.25+, and Xcode with the Metal toolchain available
+Requires Blood 0.0.22, CMake 3.25+, and Xcode with the Metal toolchain available
 (`xcrun -find metal`). CMake fetches the native sources on the first build. The
 native build defaults to Blood's macOS 15.0 deployment target; set
 `CMAKE_OSX_DEPLOYMENT_TARGET` explicitly in CMake if you need a different target.
@@ -39,6 +39,23 @@ blood test --engine native --release
 blood run mlx_demo.main
 PYTHONPATH=build/stream python stream-example/check.py
 ```
+
+### Blood upgrades and the pre-commit hook
+
+Configure the staged release-pin check once per clone (Git 2.54 or later):
+
+```sh
+git config --local hook.blood-pin.event pre-commit
+git config --local hook.blood-pin.command 'python3 scripts/check_blood_pin.py'
+```
+
+When upgrading Blood, update `toolchain` in both `workspace.blood` and
+`stream-example/workspace.blood`, the version and all three archive checksums in
+`.github/blood-compiler.env` (from the release's `SHA256SUMS.txt`), and the Blood
+requirements in both READMEs. Stage these files together: the hook reads the Git
+index, not unstaged edits. CI runs the same check even without the hook installed.
+To check unstaged edits, run `python3 scripts/check_blood_pin.py --worktree`.
+Run the guard's regression tests with `python3 -m unittest discover -s tests -v`.
 
 ## Use in a local Blood workspace
 

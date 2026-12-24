@@ -2,3 +2,4 @@
 /stream-example/.blood/
 /mlx/.native/
 /build/
+__pycache__/
