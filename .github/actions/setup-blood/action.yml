@@ -1,0 +1,21 @@
+name: Install Blood
+description: Install the pinned Blood compiler for the runner
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        source "$GITHUB_WORKSPACE/.github/blood-compiler.env"
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64) platform=linux-x86_64; checksum=$BLOOD_SHA256_LINUX_X86_64 ;;
+          Linux-aarch64) platform=linux-arm64; checksum=$BLOOD_SHA256_LINUX_ARM64 ;;
+          Darwin-arm64) platform=macos-arm64; checksum=$BLOOD_SHA256_MACOS_ARM64 ;;
+          *) echo "Unsupported Blood host" >&2; exit 1 ;;
+        esac
+        mkdir "$RUNNER_TEMP/blood"
+        cd "$RUNNER_TEMP/blood"
+        curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${platform}.tar.gz" -o compiler.tar.gz
+        echo "$checksum  compiler.tar.gz" | shasum -a 256 -c -
+        tar -xzf compiler.tar.gz
+        echo "$PWD" >> "$GITHUB_PATH"

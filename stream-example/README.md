@@ -4,7 +4,7 @@ This optional Apple Silicon example builds `blood_ops`, a Python extension for
 inference. It uses the active Python environment's MLX 0.32.5 and nanobind 3.1.0.
 It does not link the standalone `libblood_mlx` or open a second command queue.
 
-From the `blood-mlx` root, with Blood 0.0.19, CMake 3.25+, Clang and Python
+From the `blood-mlx` root, with Blood 0.0.22, CMake 3.25+, Clang and Python
 3.11–3.13 on PATH:
 
 ```sh

@@ -2,7 +2,7 @@ name: Check bindings
 on:
   push:
     branches: [main]
-    paths: ['**/*.blood', 'native/**', 'stream-example/**', 'CMakeLists.txt', '.github/workflows/check.yml']
+    paths: ['**/*.blood', 'native/**', 'stream-example/**', 'CMakeLists.txt', '.github/**', 'scripts/**', 'tests/**', '**/README.md']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -23,24 +23,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
-      - name: Install the pinned compiler
-        shell: bash
+      - name: Check Blood release pins and guard regressions
         run: |
-          case "$(uname -sm)" in
-            'Darwin arm64')
-              platform=macos-arm64
-              sha=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
-            'Linux x86_64')
-              platform=linux-x86_64
-              sha=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
-            *) exit 1 ;;
-          esac
-          mkdir "$RUNNER_TEMP/blood"
-          cd "$RUNNER_TEMP/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-$platform.tar.gz" -o compiler.tar.gz
-          echo "$sha  compiler.tar.gz" | shasum -a 256 -c -
-          tar -xzf compiler.tar.gz
-          echo "$PWD" >> "$GITHUB_PATH"
+          python3 scripts/check_blood_pin.py
+          python3 -m unittest discover -s tests -v
+      - name: Install the pinned compiler
+        uses: ./.github/actions/setup-blood
       - name: Check Blood sources
         run: |
           blood check
